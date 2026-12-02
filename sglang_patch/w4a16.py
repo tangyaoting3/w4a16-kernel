@@ -1,40 +1,39 @@
 """SGLang 接入层：W4A16 量化方法（对称 4bit 权重 / 16bit 激活）。
 
-放置位置：python/sglang/srt/layers/quantization/w4a16.py
+放置位置：<site-packages>/sglang/srt/layers/quantization/w4a16.py
 
-本文件按 SGLang main（scheme 重构后）的接口编写：
-    LinearMethodBase.create_weights(
-        self, layer, input_size_per_partition, output_partition_sizes,
-        input_size, output_size, params_dtype, **extra_weight_attrs)
-    LinearMethodBase.apply(self, layer, x, bias=None) -> torch.Tensor
+结构完全复刻同版本的 AWQ（awq/awq.py + awq/schemes/awq_linear.py）：
 
-设计要点
---------
-- 只做 Linear（dense），不碰 MoE / attention
-- 按 M 分派 kernel：M=1 走寄存器 GEMV（v2），M>=2 走 tensor core（v3）
-- 权重格式见 w4a16-kernel 仓库的 docs/format.md
+    W4A16Config.get_quant_method()  →  设置 layer.scheme，返回 W4A16LinearMethod
+    W4A16LinearMethod               →  三层转发给 layer.scheme（create/process/apply）
+    W4A16LinearScheme               →  真正注册参数、调用 kernel
+
+关键点（之前失败的根因）：
+    1. qweight 必须用 PackedvLLMParameter(packed_dim=1, packed_factor=8)，
+       这样 linear.py 的 weight_loader 才会调用 adjust_shard_indexes_for_packing，
+       把 fused QKV/gate_up 的 shard_size 按 8 折分。
+    2. scales 必须用 GroupQuantScaleParameter（不是普通 Parameter）。
+    3. layer.scheme 必须在 get_quant_method 里挂上，否则 create_weights 取不到。
 """
 from __future__ import annotations
 
 from typing import List, Optional
 
 import torch
-from torch.nn import Parameter
 
+from sglang.srt.layers.parameter import (
+    GroupQuantScaleParameter,
+    PackedvLLMParameter,
+)
 from sglang.srt.layers.quantization.base_config import (
     LinearMethodBase,
     QuantizationConfig,
 )
-
-try:
-    from sglang.srt.layers.parameter import set_weight_attrs
-except ImportError:  # 不同版本路径不同
-    from sglang.srt.utils import set_weight_attrs  # type: ignore
+from sglang.srt.layers.quantization.base_scheme import BaseLinearScheme
 
 
 def _w4a16_forward(x: torch.Tensor, qweight: torch.Tensor,
                    scales: torch.Tensor, out_features: int) -> torch.Tensor:
-    """按 M 分派 kernel，返回 [M, N] float32。"""
     from w4a16.kernel_v2 import w4a16_gemv_v2
     from w4a16.kernel_v3 import w4a16_gemv_v3
 
@@ -46,6 +45,125 @@ def _w4a16_forward(x: torch.Tensor, qweight: torch.Tensor,
         y = w4a16_gemv_v3(x, qweight, scales, block_k=128, block_n=128,
                           m_tile=32)
     return y[:, :out_features]
+
+
+class W4A16LinearScheme(BaseLinearScheme):
+    """真正干活的一层：注册参数 + 前向调 kernel。"""
+
+    # 防御：某些版本的 linear.py 会读这个属性
+    requires_weight_loader_v2 = False
+
+    def __init__(self, quant_config: "W4A16Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        params_dtype: torch.dtype,
+        weight_loader,
+        **kwargs,
+    ):
+        G = self.quant_config.group_size
+        PACK = self.quant_config.pack_factor
+
+        if input_size_per_partition % G != 0:
+            raise ValueError(
+                f"input_size={input_size_per_partition} 必须能被 group_size={G} 整除"
+            )
+
+        output_size_per_partition = sum(output_partition_sizes)
+        if output_size_per_partition % PACK != 0:
+            raise ValueError(
+                f"output_size={output_size_per_partition} 必须能被 pack_factor={PACK} 整除"
+            )
+
+        qweight = PackedvLLMParameter(
+            data=torch.empty(
+                input_size_per_partition,
+                output_size_per_partition // PACK,
+                dtype=torch.int32,
+            ),
+            input_dim=0,
+            output_dim=1,
+            packed_dim=1,
+            packed_factor=PACK,
+            weight_loader=weight_loader,
+        )
+
+        scales = GroupQuantScaleParameter(
+            data=torch.empty(
+                input_size_per_partition // G,
+                output_size_per_partition,
+                dtype=params_dtype,
+            ),
+            input_dim=0,
+            output_dim=1,
+            weight_loader=weight_loader,
+        )
+
+        # 兼容 0.5.23 linear.py 的 param.pack_factor（上游字段名不一致）
+        qweight.pack_factor = PACK
+        layer.register_parameter("qweight", qweight)
+        layer.register_parameter("scales", scales)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """不需要重排，留空。"""
+        return None
+
+    def apply_weights(self, layer: torch.nn.Module, x: torch.Tensor,
+                      bias: Optional[torch.Tensor]) -> torch.Tensor:
+        N = layer.qweight.shape[1] * self.quant_config.pack_factor
+
+        if x.dim() == 3:
+            x = x.reshape(-1, x.shape[-1])
+
+        if x.shape[0] >= 2:
+            from w4a16.kernel_v4 import w4a16_gemm_v4
+            out = w4a16_gemm_v4(x, layer.qweight, layer.scales)
+        else:
+            out = _w4a16_forward(x, layer.qweight, layer.scales, N)
+
+        if bias is not None:
+            out = out + bias
+
+        return out.to(x.dtype)
+
+
+class W4A16LinearMethod(LinearMethodBase):
+    """纯转发，一行不改地照抄 AWQLinearMethod。"""
+
+    def __init__(self, quant_config: "W4A16Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        layer.scheme.create_weights(
+            layer=layer,
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_loader=weight_loader,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.scheme.process_weights_after_loading(layer)
+
+    def apply(self, layer: torch.nn.Module, x: torch.Tensor,
+              bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return layer.scheme.apply_weights(layer, x, bias)
 
 
 class W4A16Config(QuantizationConfig):
@@ -74,78 +192,24 @@ class W4A16Config(QuantizationConfig):
         return []
 
     @classmethod
-    def from_config(cls, config: dict) -> "W4A16Config":
-        qc = config.get("quantization_config", {}) or {}
+    def from_config(cls, config) -> "W4A16Config":
+        qc = (config or {}).get("quantization_config", {}) or {}
         return cls(
             group_size=int(qc.get("group_size", 128)),
             pack_factor=int(qc.get("pack_factor", 8)),
         )
 
+    def get_scaled_act_names(self) -> List[str]:
+        return []
+
+    def get_linear_scheme(self, layer: torch.nn.Module):
+        return W4A16LinearScheme(self)
+
     def get_quant_method(self, layer, prefix: str = ""):
         from sglang.srt.layers.linear import LinearBase
 
         if isinstance(layer, LinearBase):
+            # 关键：先把 scheme 挂到 layer 上，AWQ 就是这么做的
+            layer.scheme = self.get_linear_scheme(layer)
             return W4A16LinearMethod(self)
         return None
-
-
-class W4A16LinearMethod(LinearMethodBase):
-    def __init__(self, quant_config: W4A16Config) -> None:
-        self.quant_config = quant_config
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: List[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        G = self.quant_config.group_size
-        PACK = self.quant_config.pack_factor
-        K = input_size_per_partition
-        N = sum(output_partition_sizes)
-
-        assert K % G == 0, f"K={K} 必须能被 group_size={G} 整除"
-        assert N % PACK == 0, f"N={N} 必须能被 pack_factor={PACK} 整除"
-
-        qweight = Parameter(
-            torch.empty((K, N // PACK), dtype=torch.int32),
-            requires_grad=False,
-        )
-        layer.register_parameter("qweight", qweight)
-        set_weight_attrs(qweight, {**extra_weight_attrs,
-                                   "input_dim": 0, "output_dim": 1})
-
-        scales = Parameter(
-            torch.empty((K // G, N), dtype=params_dtype),
-            requires_grad=False,
-        )
-        layer.register_parameter("scales", scales)
-        set_weight_attrs(scales, {**extra_weight_attrs,
-                                  "input_dim": 0, "output_dim": 1})
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """本方案不需要重排权重，保留为 no-op（框架可能调用它）。"""
-        return None
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        N = layer.qweight.shape[1] * self.quant_config.pack_factor
-
-        # 有些路径会给 3D 输入 [B, S, K]
-        if x.dim() == 3:
-            x = x.reshape(-1, x.shape[-1])
-
-        out = _w4a16_forward(x, layer.qweight, layer.scales, N)
-
-        if bias is not None:
-            out = out + bias
-
-        return out.to(x.dtype)
